@@ -1,4 +1,5 @@
 import { createGunzip, gzipSync, inflateRawSync } from "node:zlib";
+import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -220,15 +221,41 @@ function buildOewn(archive) {
   return { shards, entries, version: "2025" };
 }
 
-async function writeShards(name, shards) {
-  let bytes = 0;
-  for (let index = 0; index < BUCKET_COUNT; index += 1) {
-    const body = JSON.stringify(shards[index] || {});
-    const compressed = gzipSync(body, { level: 9 });
-    bytes += compressed.length;
-    await writeFile(join(outputRoot, `${name}-${index.toString(16).padStart(2, "0")}.json.gz`), compressed);
+// The same 64 shards as one file, which is what the extension downloads: one
+// request, one checksum. Keep this layout in step with the extension's
+// dictionary-pack.js:
+//   "IMPK" | uint32 big-endian header length | header JSON | shards end to end
+// header: { format: "imprint-pack", version: 1, id, shards: { "0a": [offset, length] } }
+// with offsets counted from the first byte after the header.
+function buildPack(id, shards) {
+  const index = {};
+  let offset = 0;
+  for (const [name, body] of Object.entries(shards)) {
+    index[name] = [offset, body.length];
+    offset += body.length;
   }
-  return bytes;
+  const header = Buffer.from(JSON.stringify({ format: "imprint-pack", version: 1, id, shards: index }));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(header.length);
+  return Buffer.concat([Buffer.from("IMPK"), length, header, ...Object.values(shards)]);
+}
+
+// Writes a pack's 64 shards and its single-file form, and returns what the
+// catalog says about the file a learner downloads.
+async function writeShards(name, shards) {
+  const compressed = {};
+  for (let index = 0; index < BUCKET_COUNT; index += 1) {
+    const hex = index.toString(16).padStart(2, "0");
+    compressed[hex] = gzipSync(JSON.stringify(shards[index] || {}), { level: 9 });
+    await writeFile(join(outputRoot, `${name}-${hex}.json.gz`), compressed[hex]);
+  }
+  const pack = buildPack(name, compressed);
+  await writeFile(join(outputRoot, `${name}.imprintpack`), pack);
+  return {
+    url: `${downloadBase}${name}.imprintpack`,
+    bytes: pack.length,
+    sha256: createHash("sha256").update(pack).digest("hex")
+  };
 }
 
 console.log("dictionary build: downloading JMdict…");
@@ -249,10 +276,10 @@ const credit = {
   oewn: { source: "Global WordNet Association", license: "CC BY 4.0", home: "https://en-word.net/" }
 };
 const packs = [
-  { id: "jmdict", name: "JMdict", from: "ja", to: ["en"], ...credit.jmdict, version: jmdict.version, entries: jmdict.entries, bytes: await writeShards("jmdict", jmdict.shards) },
-  { id: "cedict-zh", name: "CC-CEDICT", from: "zh", to: ["en"], ...credit.cedict, version: cedict.version, entries: cedict.entries, bytes: await writeShards("cedict-zh", cedict.zhShards) },
-  { id: "cedict-en", name: "CC-CEDICT", from: "en", to: ["zh"], ...credit.cedict, version: cedict.version, entries: cedict.entries, bytes: await writeShards("cedict-en", cedict.enShards) },
-  { id: "oewn", name: "Open English WordNet", from: "en", to: ["en"], ...credit.oewn, version: oewn.version, entries: oewn.entries, bytes: await writeShards("oewn", oewn.shards) }
+  { id: "jmdict", name: "JMdict", from: "ja", to: ["en"], ...credit.jmdict, version: jmdict.version, entries: jmdict.entries, ...await writeShards("jmdict", jmdict.shards) },
+  { id: "cedict-zh", name: "CC-CEDICT", from: "zh", to: ["en"], ...credit.cedict, version: cedict.version, entries: cedict.entries, ...await writeShards("cedict-zh", cedict.zhShards) },
+  { id: "cedict-en", name: "CC-CEDICT", from: "en", to: ["zh"], ...credit.cedict, version: cedict.version, entries: cedict.entries, ...await writeShards("cedict-en", cedict.enShards) },
+  { id: "oewn", name: "Open English WordNet", from: "en", to: ["en"], ...credit.oewn, version: oewn.version, entries: oewn.entries, ...await writeShards("oewn", oewn.shards) }
 ];
 await writeFile(join(outputRoot, "catalog.json"), JSON.stringify({
   schema: 1,
@@ -260,7 +287,8 @@ await writeFile(join(outputRoot, "catalog.json"), JSON.stringify({
   release: releaseTag || null,
   downloadBase,
   shards: BUCKET_COUNT,
-  // Each pack's files are <id>-00.json.gz … <id>-3f.json.gz under downloadBase.
+  // Each pack is one file, <id>.imprintpack at its url, checked by sha256; the
+  // same data is also there as <id>-00.json.gz … <id>-3f.json.gz under downloadBase.
   packs
 }, null, 2));
 const sizes = Object.fromEntries(packs.map(pack => [pack.id, pack.bytes]));

@@ -27,8 +27,19 @@ licences. Each pack keeps its source's credit wherever it is shown.
 
 Each pack is 64 gzipped JSON shards, `<pack>-00.json.gz` to `<pack>-3f.json.gz`.
 A word is found in the shard given by an FNV-1a hash of its NFKC form, modulo 64.
-`catalog.json` lists every pack with its languages, source, licence, version,
-entry count and total size.
+
+The extension downloads each pack as one file, `<pack>.imprintpack`: the same
+64 shards end to end behind a small index, so a download is one request and
+one checksum.
+
+```
+"IMPK" | uint32 big-endian header length | header JSON (UTF-8) | shards
+header: { "format": "imprint-pack", "version": 1, "id": "...", "shards": { "00": [offset, length], ... } }
+```
+
+Offsets count from the first byte after the header. `catalog.json` lists every
+pack with its languages, source, licence, version and entry count, and the
+`url`, size in `bytes` and `sha256` of its `.imprintpack` file.
 
 ## Building
 
