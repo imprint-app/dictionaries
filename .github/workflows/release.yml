@@ -1,0 +1,49 @@
+name: Build and release dictionaries
+
+# Every Monday, and on demand from the Actions tab.
+on:
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Name the release
+        run: echo "RELEASE_TAG=$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: Build packs from upstream
+        run: node --max-old-space-size=6144 scripts/build.mjs dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/* \
+            --title "$RELEASE_TAG" \
+            --notes-file dist/NOTICE.md \
+            --latest
+
+      # Older builds are only useful for rolling back, and four weeks is enough.
+      - name: Keep the four newest releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[4:] | .[].tagName' \
+            | xargs -r -n1 gh release delete --yes --cleanup-tag
