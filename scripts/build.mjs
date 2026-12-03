@@ -274,7 +274,9 @@ function buildOewn(archive) {
       entries += 1;
     }
   }
-  return { shards, entries, version: "2025" };
+  // ".1": rows say each definition's part of speech (dp); a new version makes
+  // installed copies fetch it again.
+  return { shards, entries, version: "2025.1" };
 }
 
 // JMdict's Spanish glosses, from the full file (JMdict_e has English only).
