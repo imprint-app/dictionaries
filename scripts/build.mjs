@@ -5,6 +5,7 @@ import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
+import { createRequire } from "node:module";
 
 // Builds every pack from its upstream source into one flat folder, ready to be
 // attached to a release: <pack>-<bucket>.json.gz for each of 64 shards, plus
@@ -476,7 +477,8 @@ const credit = {
   cedict: { source: "MDBG", license: "CC BY-SA 4.0", home: "https://cc-cedict.org/wiki/" },
   oewn: { source: "Global WordNet Association", license: "CC BY 4.0", home: "https://en-word.net/" },
   krdict: { source: "National Institute of Korean Language", license: "CC BY-SA 2.0 KR", home: "https://krdict.korean.go.kr/" },
-  wiktionary: { source: "Wiktionary via Kaikki", license: "CC BY-SA 4.0", home: "https://kaikki.org/" }
+  wiktionary: { source: "Wiktionary via Kaikki", license: "CC BY-SA 4.0", home: "https://kaikki.org/" },
+  ipadic: { source: "IPADIC (NAIST) with JMdict additions", license: "IPADIC licence; JMdict CC BY-SA 4.0", home: "https://github.com/taku910/mecab/tree/master/mecab-ipadic" }
 };
 const packs = [];
 const pack = async (id, name, from, to, about, built, shards) => {
@@ -484,10 +486,37 @@ const pack = async (id, name, from, to, about, built, shards) => {
   console.log(`dictionary build: ${id} — ${built.entries} entries`);
 };
 
+// JMdict's rows, once each, for the analyzer's added verbs and adjectives.
+let jmdictRows = null;
+const rowsOf = shards => {
+  const byId = new Map();
+  for (const shard of shards) for (const rows of Object.values(shard || {})) for (const row of rows) byId.set(row.i || row.h, row);
+  return [...byId.values()];
+};
+
 if (wanted("jmdict")) {
   console.log("dictionary build: downloading JMdict…");
   const jmdict = buildJmdict(await downloadGzipText(sources.jmdict));
   await pack("jmdict", "JMdict", "ja", ["en"], credit.jmdict, jmdict, jmdict.shards);
+  jmdictRows = rowsOf(jmdict.shards);
+}
+// Not a dictionary: the Japanese analyzer's own (which word a sentence's
+// characters make, and each word's dictionary form). Its twelve files keep
+// the names kuromoji reads them by.
+if (wanted("ipadic")) {
+  console.log("dictionary build: building the Japanese analyzer dictionary…");
+  if (!jmdictRows) jmdictRows = rowsOf(buildJmdict(await downloadGzipText(sources.jmdict)).shards);
+  const { buildIpadic } = createRequire(import.meta.url)("./ipadic.cjs");
+  const ipadic = await buildIpadic(jmdictRows);
+  for (const [file, body] of Object.entries(ipadic.files)) await writeFile(join(outputRoot, `ipadic-${file}.gz`), body);
+  const body = buildPack("ipadic", ipadic.files);
+  await writeFile(join(outputRoot, "ipadic.imprintpack"), body);
+  packs.push({
+    id: "ipadic", name: "IPADIC", from: "ja", to: [], ...credit.ipadic,
+    version: new Date().toISOString().slice(0, 10), entries: ipadic.words,
+    url: `${downloadBase}ipadic.imprintpack`, bytes: body.length, sha256: createHash("sha256").update(body).digest("hex")
+  });
+  console.log(`dictionary build: ipadic — ${ipadic.words} JMdict words added (${ipadic.rows} rows)`);
 }
 if (wanted("cedict")) {
   console.log("dictionary build: downloading CC-CEDICT…");
@@ -543,7 +572,8 @@ await writeFile(join(outputRoot, "NOTICE.md"), `# Dictionaries
 - CC-CEDICT is provided by the CC-CEDICT project / MDBG. Its generated shards are redistributed under CC BY-SA 4.0. <https://cc-cedict.org/wiki/>
 - Open English WordNet is provided by the Open English WordNet community. Its generated shards are redistributed under CC BY 4.0. <https://en-word.net/>
 - The Korean Basic Dictionary (한국어기초사전) is provided by the National Institute of Korean Language. Its translations into English, Chinese, Japanese and Spanish are redistributed under CC BY-SA 2.0 KR. <https://krdict.korean.go.kr/>
-- The Spanish and French entries of the English Wiktionary are provided by Wiktionary's contributors, as extracted by Kaikki (wiktextract). They are redistributed under CC BY-SA 4.0. <https://kaikki.org/>
+- The Spanish and French entries of the English Wiktionary, and the "form of" senses of its English entries, are provided by Wiktionary's contributors, as extracted by Kaikki (wiktextract). They are redistributed under CC BY-SA 4.0. <https://kaikki.org/>
+- The Japanese analyzer dictionary is built with kuromoji (Apache License 2.0) from IPADIC (mecab-ipadic, copyright Nara Institute of Science and Technology, redistributed under its own licence, which allows redistribution with this notice), with verbs and adjectives added from JMdict (CC BY-SA 4.0). <https://github.com/taku910/mecab/tree/master/mecab-ipadic>
 
 Licence texts: <https://creativecommons.org/licenses/by-sa/4.0/>, <https://creativecommons.org/licenses/by-sa/2.0/kr/> and <https://creativecommons.org/licenses/by/4.0/>. Every displayed dictionary result preserves its source attribution.
 `);

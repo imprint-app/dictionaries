@@ -23,6 +23,7 @@ https://github.com/imprint-app/dictionaries/releases/latest/download/catalog.jso
 | `krdict-en`, `krdict-zh`, `krdict-ja`, `krdict-es` | Korean → English, Chinese, Japanese, Spanish | [Korean Basic Dictionary](https://krdict.korean.go.kr/) (한국어기초사전), National Institute of Korean Language, from its monthly full export | [CC BY-SA 2.0 KR](https://creativecommons.org/licenses/by-sa/2.0/kr/) |
 | `wiktionary-es`, `wiktionary-fr` | Spanish → English, French → English | The Spanish and French entries of the English [Wiktionary](https://en.wiktionary.org/), as extracted by [Kaikki](https://kaikki.org/) | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
 | `english-forms` | English (any reference) | What each English word form is a form of (`went` → `go`), from the "form of" senses of the English Wiktionary as extracted by Kaikki. No meanings: the learner's own dictionary explains the base | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| `ipadic` | Japanese (any reference) | The Japanese analyzer's dictionary: kuromoji's binary [IPADIC](https://github.com/taku910/mecab/tree/master/mecab-ipadic), rebuilt from the IPADIC seed with the JMdict verbs and i-adjectives IPADIC lacks (ググる, エモい). Twelve files, kept under the names kuromoji reads | IPADIC licence; JMdict additions CC BY-SA 4.0 |
 
 An inflected form in a Wiktionary pack (Spanish `fue`, French `irai`) has no
 definitions of its own: its row names the word it is a form of (`b`) and how

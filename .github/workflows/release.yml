@@ -24,6 +24,10 @@ jobs:
         with:
           node-version: 22
 
+      # kuromoji builds the Japanese analyzer dictionary from the IPADIC seed.
+      - name: Install build tools
+        run: npm ci
+
       - name: Name the release
         run: echo "RELEASE_TAG=$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
