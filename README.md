@@ -19,6 +19,14 @@ https://github.com/imprint-app/dictionaries/releases/latest/download/catalog.jso
 | `cedict-zh` | Chinese → English | [CC-CEDICT](https://cc-cedict.org/wiki/), MDBG | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
 | `cedict-en` | English → Chinese | CC-CEDICT, reverse index | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
 | `oewn` | English → English | [Open English WordNet](https://en-word.net/), Global WordNet Association | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `jmdict-es` | Japanese → Spanish | JMdict's Spanish glosses, from the full `JMdict.gz` | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| `krdict-en`, `krdict-zh`, `krdict-ja`, `krdict-es` | Korean → English, Chinese, Japanese, Spanish | [Korean Basic Dictionary](https://krdict.korean.go.kr/) (한국어기초사전), National Institute of Korean Language, from its monthly full export | [CC BY-SA 2.0 KR](https://creativecommons.org/licenses/by-sa/2.0/kr/) |
+| `wiktionary-es`, `wiktionary-fr` | Spanish → English, French → English | The Spanish and French entries of the English [Wiktionary](https://en.wiktionary.org/), as extracted by [Kaikki](https://kaikki.org/) | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+
+An inflected form in a Wiktionary pack (Spanish `fue`, French `irai`) has no
+definitions of its own: its row names the word it is a form of (`b`) and how
+(`g`, "third-person singular preterite indicative of ir"), and the extension
+shows that word's meaning.
 
 The packs are adaptations of these works and are redistributed under the same
 licences. Each pack keeps its source's credit wherever it is shown.
@@ -49,6 +57,14 @@ node scripts/build.mjs dist
 
 Requires Node 20 or newer. The release workflow runs this every Monday and can
 be started by hand from the Actions tab.
+
+For a local run, `IMPRINT_ONLY` builds some sources only (`jmdict`, `cedict`,
+`oewn`, `jmdict-es`, `krdict`, `wiktionary`, comma-separated), and each
+`IMPRINT_*_URL` may point at a file already downloaded:
+
+```
+IMPRINT_ONLY=krdict IMPRINT_KRDICT_URL=./krdict.zip node scripts/build.mjs dist
+```
 
 ## Licence
 

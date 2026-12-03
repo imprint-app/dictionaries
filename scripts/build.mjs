@@ -1,6 +1,8 @@
 import { createGunzip, gzipSync, inflateRawSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 
@@ -19,8 +21,20 @@ const downloadBase = releaseTag
 const sources = {
   jmdict: process.env.IMPRINT_JMDICT_URL || "https://www.edrdg.org/pub/Nihongo/JMdict_e.gz",
   cedict: process.env.IMPRINT_CEDICT_URL || "https://cc-cedict.org/editor/editor_export_cedict.php?c=gz",
-  oewn: process.env.IMPRINT_OEWN_URL || "https://en-word.net/static/english-wordnet-2025-json.zip"
+  oewn: process.env.IMPRINT_OEWN_URL || "https://en-word.net/static/english-wordnet-2025-json.zip",
+  // The full JMdict, every gloss language; jmdict-es keeps the Spanish ones.
+  jmdictAll: process.env.IMPRINT_JMDICT_ALL_URL || "https://www.edrdg.org/pub/Nihongo/JMdict.gz",
+  // The Korean Basic Dictionary's own monthly export: JSON files in a ZIP.
+  krdict: process.env.IMPRINT_KRDICT_URL || "https://krdict.korean.go.kr/dicBatchDownload?seq=223",
+  // English Wiktionary, already parsed by wiktextract, one JSON entry a line.
+  wiktionaryEs: process.env.IMPRINT_WIKTIONARY_ES_URL || "https://kaikki.org/dictionary/Spanish/kaikki.org-dictionary-Spanish.jsonl.gz",
+  wiktionaryFr: process.env.IMPRINT_WIKTIONARY_FR_URL || "https://kaikki.org/dictionary/French/kaikki.org-dictionary-French.jsonl.gz"
 };
+// For a local run: IMPRINT_ONLY=krdict,wiktionary build just those sources
+// (the catalog then lists only their packs). A source may be a local path.
+const only = new Set(String(process.env.IMPRINT_ONLY || "").split(",").map(value => value.trim()).filter(Boolean));
+const wanted = name => !only.size || only.has(name);
+const isLocal = source => !/^https?:/i.test(source);
 const BUCKET_COUNT = 64;
 
 function bucketFor(value) {
@@ -66,6 +80,11 @@ function add(shards, key, row) {
 }
 
 async function downloadGzipText(url) {
+  if (isLocal(url)) {
+    const chunks = [];
+    for await (const chunk of createReadStream(url).pipe(createGunzip())) chunks.push(chunk);
+    return Buffer.concat(chunks).toString("utf8");
+  }
   const response = await fetch(url, { headers: { "User-Agent": "Imprint dictionary builder/1.0" } });
   if (!response.ok || !response.body) throw new Error(`${url} returned HTTP ${response.status}`);
   const chunks = [];
@@ -73,7 +92,23 @@ async function downloadGzipText(url) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+// A gzipped JSON-lines source, one parsed line at a time: Wiktionary's
+// Spanish is over a gigabyte unpacked, too much to hold as one string.
+async function* gzipJsonLines(source) {
+  let input;
+  if (isLocal(source)) input = createReadStream(source);
+  else {
+    const response = await fetch(source, { headers: { "User-Agent": "Imprint dictionary builder/1.0" } });
+    if (!response.ok || !response.body) throw new Error(`${source} returned HTTP ${response.status}`);
+    input = Readable.fromWeb(response.body);
+  }
+  for await (const line of createInterface({ input: input.pipe(createGunzip()), crlfDelay: Infinity })) {
+    if (line) yield JSON.parse(line);
+  }
+}
+
 async function downloadBuffer(url) {
+  if (isLocal(url)) return readFile(url);
   const response = await fetch(url, { headers: { "User-Agent": "Imprint dictionary builder/1.0" } });
   if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
   return Buffer.from(await response.arrayBuffer());
@@ -221,6 +256,126 @@ function buildOewn(archive) {
   return { shards, entries, version: "2025" };
 }
 
+// JMdict's Spanish glosses, from the full file (JMdict_e has English only).
+// Same row as the English pack, so the extension reads both one way.
+function buildJmdictSpanish(xml) {
+  const entities = Object.fromEntries([...xml.matchAll(/<!ENTITY\s+([\w.-]+)\s+"([^"]*)">/g)]
+    .map(match => [match[1], decodeXml(match[2])]));
+  const version = xml.match(/JMdict created:\s*(\d{4}-\d{2}-\d{2})/)?.[1] || new Date().toISOString().slice(0, 10);
+  const spanish = sense => [...sense.matchAll(/<gloss\s[^>]*xml:lang="spa"[^>]*>([\s\S]*?)<\/gloss>/g)]
+    .map(match => decodeXml(match[1].replace(/<[^>]+>/g, ""), entities)).filter(Boolean);
+  const shards = [];
+  let entries = 0;
+  for (const match of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/g)) {
+    const entry = match[1];
+    const senses = [...entry.matchAll(/<sense>([\s\S]*?)<\/sense>/g)].map(sense => sense[1]);
+    const definitions = unique(senses.flatMap(spanish)).slice(0, 6);
+    const spellings = values(entry, "keb", entities);
+    const readings = values(entry, "reb", entities);
+    if (!definitions.length || (!spellings.length && !readings.length)) continue;
+    const partsOfSpeech = unique(senses.flatMap(sense => values(sense, "pos", entities))).slice(0, 4);
+    const priority = values(entry, "ke_pri", entities).concat(values(entry, "re_pri", entities));
+    const common = priority.some(code => /^(?:news1|ichi1|spec1|gai1|nf\d\d)$/i.test(code));
+    const row = {
+      h: spellings[0] || readings[0],
+      r: readings[0] || "",
+      d: definitions,
+      p: partsOfSpeech,
+      t: common ? ["common word"] : [],
+      i: first(entry, "ent_seq", entities),
+      c: common,
+      v: version
+    };
+    for (const form of unique([...spellings, ...readings])) add(shards, form, row);
+    entries += 1;
+  }
+  return { shards, entries, version };
+}
+
+// The Korean Basic Dictionary: about 54,000 learner headwords, each sense
+// translated into eleven languages. One pack per reference language, so a
+// learner downloads only the translations they read.
+const KRDICT_LANGUAGES = { en: "영어", zh: "중국어", ja: "일본어", es: "스페인어" };
+const KOREAN_PARTS = {
+  "명사": "noun", "의존 명사": "dependent noun", "대명사": "pronoun", "수사": "numeral", "동사": "verb",
+  "보조 동사": "auxiliary verb", "형용사": "adjective", "보조 형용사": "auxiliary adjective", "관형사": "determiner",
+  "부사": "adverb", "감탄사": "interjection", "조사": "particle", "어미": "ending", "접사": "affix"
+};
+const KOREAN_LEVELS = { "초급": "beginner", "중급": "intermediate", "고급": "advanced" };
+const list = value => (value == null ? [] : [].concat(value));
+const feats = node => Object.fromEntries(list(node?.feat).map(feat => [feat.att, feat.val]));
+
+function buildKrdict(archive) {
+  const shards = Object.fromEntries(Object.keys(KRDICT_LANGUAGES).map(code => [code, []]));
+  const entries = Object.fromEntries(Object.keys(KRDICT_LANGUAGES).map(code => [code, 0]));
+  let version = "";
+  for (const [name, body] of unzip(archive)) {
+    if (!/\.json$/i.test(name)) continue;
+    const resource = JSON.parse(body.toString("utf8")).LexicalResource;
+    version ||= String(feats(resource.GlobalInformation).creationDate || "").slice(0, 10).replaceAll("/", "-");
+    for (const entry of list(resource.Lexicon?.LexicalEntry)) {
+      const about = feats(entry);
+      const lemma = list(entry.Lemma).map(feats).find(item => item.writtenForm)?.writtenForm || "";
+      // Affixes and endings are written with a hyphen (-님, -었-): looked up
+      // bare, as a learner would select them.
+      const headword = lemma.replace(/\d+$/u, "").replace(/^-+|-+$/g, "");
+      if (!headword) continue;
+      const pronunciation = list(entry.WordForm).map(feats).find(item => item.type === "발음")?.pronunciation || "";
+      const part = KOREAN_PARTS[about.partOfSpeech];
+      const level = KOREAN_LEVELS[about.vocabularyLevel];
+      const senses = list(entry.Sense);
+      for (const [code, language] of Object.entries(KRDICT_LANGUAGES)) {
+        const definitions = unique(senses.map(sense => {
+          const equivalent = list(sense.Equivalent).map(feats).find(item => item.language === language);
+          return String(equivalent?.lemma || equivalent?.definition || "").trim();
+        })).slice(0, 6);
+        if (!definitions.length) continue;
+        add(shards[code], headword, {
+          h: headword,
+          r: pronunciation.replaceAll("ː", ""),
+          d: definitions,
+          p: part ? [part] : [],
+          t: level ? [level] : [],
+          i: String(entry.val || ""),
+          ...(about.origin && about.origin !== headword ? { o: about.origin } : {}),
+          v: version
+        });
+        entries[code] += 1;
+      }
+    }
+  }
+  return { shards, entries, version };
+}
+
+// English Wiktionary's entries for one language, as wiktextract parses them.
+// A word's own senses become definitions; an inflected form (fue, irai) keeps
+// only what it is a form of, and the extension shows that word's meaning with
+// the form named beside it.
+async function buildWiktionary(source) {
+  const shards = [];
+  let entries = 0;
+  for await (const entry of gzipJsonLines(source)) {
+    const word = String(entry.word || "").trim();
+    if (!word || word.split(/\s+/).length > 4) continue;
+    const key = word.toLocaleLowerCase();
+    const definitions = [];
+    const bases = [];
+    for (const sense of entry.senses || []) {
+      if ((sense.tags || []).includes("no-gloss")) continue;
+      const gloss = String((sense.glosses || []).at(-1) || "").trim();
+      if (!gloss) continue;
+      const base = sense.form_of?.[0]?.word || sense.alt_of?.[0]?.word || "";
+      if (base && base !== word) bases.push({ b: base, g: gloss });
+      else definitions.push(gloss);
+    }
+    const part = entry.pos ? [entry.pos] : [];
+    if (definitions.length) add(shards, key, { h: word, p: part, d: unique(definitions).slice(0, 6) });
+    for (const base of bases.slice(0, 3)) add(shards, key, { h: word, p: part, ...base });
+    if (definitions.length || bases.length) entries += 1;
+  }
+  return { shards, entries, version: new Date().toISOString().slice(0, 10) };
+}
+
 // The same 64 shards as one file, which is what the extension downloads: one
 // request, one checksum. Keep this layout in step with the extension's
 // dictionary-pack.js:
@@ -258,29 +413,60 @@ async function writeShards(name, shards) {
   };
 }
 
-console.log("dictionary build: downloading JMdict…");
-const jmdict = buildJmdict(await downloadGzipText(sources.jmdict));
-console.log(`dictionary build: parsed ${jmdict.entries} JMdict entries`);
-console.log("dictionary build: downloading CC-CEDICT…");
-const cedict = buildCedict(await downloadGzipText(sources.cedict));
-console.log(`dictionary build: parsed ${cedict.entries} CC-CEDICT entries`);
-console.log("dictionary build: downloading Open English WordNet…");
-const oewn = buildOewn(await downloadBuffer(sources.oewn));
-console.log(`dictionary build: parsed ${oewn.entries} Open English WordNet entries`);
-
+// Each source is read, then its packs written, so only one source's rows are
+// in memory at a time.
 await rm(outputRoot, { recursive: true, force: true });
 await mkdir(outputRoot, { recursive: true });
 const credit = {
   jmdict: { source: "EDRDG", license: "CC BY-SA 4.0", home: "https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project" },
   cedict: { source: "MDBG", license: "CC BY-SA 4.0", home: "https://cc-cedict.org/wiki/" },
-  oewn: { source: "Global WordNet Association", license: "CC BY 4.0", home: "https://en-word.net/" }
+  oewn: { source: "Global WordNet Association", license: "CC BY 4.0", home: "https://en-word.net/" },
+  krdict: { source: "National Institute of Korean Language", license: "CC BY-SA 2.0 KR", home: "https://krdict.korean.go.kr/" },
+  wiktionary: { source: "Wiktionary via Kaikki", license: "CC BY-SA 4.0", home: "https://kaikki.org/" }
 };
-const packs = [
-  { id: "jmdict", name: "JMdict", from: "ja", to: ["en"], ...credit.jmdict, version: jmdict.version, entries: jmdict.entries, ...await writeShards("jmdict", jmdict.shards) },
-  { id: "cedict-zh", name: "CC-CEDICT", from: "zh", to: ["en"], ...credit.cedict, version: cedict.version, entries: cedict.entries, ...await writeShards("cedict-zh", cedict.zhShards) },
-  { id: "cedict-en", name: "CC-CEDICT", from: "en", to: ["zh"], ...credit.cedict, version: cedict.version, entries: cedict.entries, ...await writeShards("cedict-en", cedict.enShards) },
-  { id: "oewn", name: "Open English WordNet", from: "en", to: ["en"], ...credit.oewn, version: oewn.version, entries: oewn.entries, ...await writeShards("oewn", oewn.shards) }
-];
+const packs = [];
+const pack = async (id, name, from, to, about, built, shards) => {
+  packs.push({ id, name, from, to, ...about, version: built.version, entries: built.entries, ...await writeShards(id, shards) });
+  console.log(`dictionary build: ${id} — ${built.entries} entries`);
+};
+
+if (wanted("jmdict")) {
+  console.log("dictionary build: downloading JMdict…");
+  const jmdict = buildJmdict(await downloadGzipText(sources.jmdict));
+  await pack("jmdict", "JMdict", "ja", ["en"], credit.jmdict, jmdict, jmdict.shards);
+}
+if (wanted("cedict")) {
+  console.log("dictionary build: downloading CC-CEDICT…");
+  const cedict = buildCedict(await downloadGzipText(sources.cedict));
+  await pack("cedict-zh", "CC-CEDICT", "zh", ["en"], credit.cedict, cedict, cedict.zhShards);
+  await pack("cedict-en", "CC-CEDICT", "en", ["zh"], credit.cedict, cedict, cedict.enShards);
+}
+if (wanted("oewn")) {
+  console.log("dictionary build: downloading Open English WordNet…");
+  const oewn = buildOewn(await downloadBuffer(sources.oewn));
+  await pack("oewn", "Open English WordNet", "en", ["en"], credit.oewn, oewn, oewn.shards);
+}
+if (wanted("jmdict-es")) {
+  console.log("dictionary build: downloading the full JMdict…");
+  const jmdictEs = buildJmdictSpanish(await downloadGzipText(sources.jmdictAll));
+  await pack("jmdict-es", "JMdict", "ja", ["es"], credit.jmdict, jmdictEs, jmdictEs.shards);
+}
+if (wanted("krdict")) {
+  console.log("dictionary build: downloading the Korean Basic Dictionary…");
+  const krdict = buildKrdict(await downloadBuffer(sources.krdict));
+  for (const code of Object.keys(KRDICT_LANGUAGES)) {
+    await pack(`krdict-${code}`, "Korean Basic Dictionary", "ko", [code], credit.krdict,
+      { version: krdict.version, entries: krdict.entries[code] }, krdict.shards[code]);
+  }
+}
+if (wanted("wiktionary")) {
+  for (const [code, source] of [["es", sources.wiktionaryEs], ["fr", sources.wiktionaryFr]]) {
+    console.log(`dictionary build: reading Wiktionary (${code})…`);
+    const wiktionary = await buildWiktionary(source);
+    await pack(`wiktionary-${code}`, "Wiktionary", code, ["en"], credit.wiktionary, wiktionary, wiktionary.shards);
+  }
+}
+
 await writeFile(join(outputRoot, "catalog.json"), JSON.stringify({
   schema: 1,
   generatedAt: new Date().toISOString(),
@@ -291,6 +477,14 @@ await writeFile(join(outputRoot, "catalog.json"), JSON.stringify({
   // same data is also there as <id>-00.json.gz … <id>-3f.json.gz under downloadBase.
   packs
 }, null, 2));
-const sizes = Object.fromEntries(packs.map(pack => [pack.id, pack.bytes]));
-await writeFile(join(outputRoot, "NOTICE.md"), `# Dictionaries\n\n- JMdict is provided by the Electronic Dictionary Research and Development Group (EDRDG). Its generated shards are redistributed under CC BY-SA 4.0. <https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project>\n- CC-CEDICT is provided by the CC-CEDICT project / MDBG. Its generated shards are redistributed under CC BY-SA 4.0. <https://cc-cedict.org/wiki/>\n- Open English WordNet is provided by the Open English WordNet community. Its generated shards are redistributed under CC BY 4.0. <https://en-word.net/>\n\nLicence texts: <https://creativecommons.org/licenses/by-sa/4.0/> and <https://creativecommons.org/licenses/by/4.0/>. Every displayed dictionary result preserves its source attribution.\n`);
-console.log(`dictionary build: wrote ${Object.values(sizes).reduce((sum, size) => sum + size, 0)} compressed bytes`);
+await writeFile(join(outputRoot, "NOTICE.md"), `# Dictionaries
+
+- JMdict (Japanese–English and Japanese–Spanish) is provided by the Electronic Dictionary Research and Development Group (EDRDG). Its generated shards are redistributed under CC BY-SA 4.0. <https://www.edrdg.org/wiki/index.php/JMdict-EDICT_Dictionary_Project>
+- CC-CEDICT is provided by the CC-CEDICT project / MDBG. Its generated shards are redistributed under CC BY-SA 4.0. <https://cc-cedict.org/wiki/>
+- Open English WordNet is provided by the Open English WordNet community. Its generated shards are redistributed under CC BY 4.0. <https://en-word.net/>
+- The Korean Basic Dictionary (한국어기초사전) is provided by the National Institute of Korean Language. Its translations into English, Chinese, Japanese and Spanish are redistributed under CC BY-SA 2.0 KR. <https://krdict.korean.go.kr/>
+- The Spanish and French entries of the English Wiktionary are provided by Wiktionary's contributors, as extracted by Kaikki (wiktextract). They are redistributed under CC BY-SA 4.0. <https://kaikki.org/>
+
+Licence texts: <https://creativecommons.org/licenses/by-sa/4.0/>, <https://creativecommons.org/licenses/by-sa/2.0/kr/> and <https://creativecommons.org/licenses/by/4.0/>. Every displayed dictionary result preserves its source attribution.
+`);
+console.log(`dictionary build: wrote ${packs.reduce((sum, item) => sum + item.bytes, 0)} bytes in ${packs.length} packs`);
