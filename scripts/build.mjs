@@ -28,7 +28,9 @@ const sources = {
   krdict: process.env.IMPRINT_KRDICT_URL || "https://krdict.korean.go.kr/dicBatchDownload?seq=223",
   // English Wiktionary, already parsed by wiktextract, one JSON entry a line.
   wiktionaryEs: process.env.IMPRINT_WIKTIONARY_ES_URL || "https://kaikki.org/dictionary/Spanish/kaikki.org-dictionary-Spanish.jsonl.gz",
-  wiktionaryFr: process.env.IMPRINT_WIKTIONARY_FR_URL || "https://kaikki.org/dictionary/French/kaikki.org-dictionary-French.jsonl.gz"
+  wiktionaryFr: process.env.IMPRINT_WIKTIONARY_FR_URL || "https://kaikki.org/dictionary/French/kaikki.org-dictionary-French.jsonl.gz",
+  // English Wiktionary is read only for what each form is a form of.
+  wiktionaryEn: process.env.IMPRINT_WIKTIONARY_EN_URL || "https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz"
 };
 // For a local run: IMPRINT_ONLY=krdict,wiktionary build just those sources
 // (the catalog then lists only their packs). A source may be a local path.
@@ -240,12 +242,30 @@ function buildOewn(archive) {
     for (const [lemma, byPart] of Object.entries(JSON.parse(body.toString("utf8")))) {
       const senses = Object.entries(byPart || {}).flatMap(([part, value]) =>
         (value?.sense || []).map(sense => ({ ...sense, part })));
-      const definitions = unique(senses.flatMap(sense => synsets.get(sense.synset)?.definition || [])).slice(0, 8);
+      // Each part of speech keeps its first few senses, and `dp` says which
+      // part each definition is, so a form can lead with its own part (went:
+      // go the verb, not go the board game).
+      const partSenses = new Map();
+      for (const sense of senses) {
+        const part = WORDNET_PARTS[sense.part] || sense.part;
+        const list = partSenses.get(part) || [];
+        for (const definition of synsets.get(sense.synset)?.definition || []) {
+          if (list.length < 4 && !list.includes(definition)) list.push(definition);
+        }
+        partSenses.set(part, list);
+      }
+      const pairs = [];
+      for (const [part, list] of partSenses) {
+        for (const definition of list) if (!pairs.some(pair => pair[0] === definition)) pairs.push([definition, part]);
+      }
+      const kept = pairs.slice(0, 12);
+      const definitions = kept.map(pair => pair[0]);
       if (!definitions.length) continue;
       const partsOfSpeech = unique(senses.map(sense => WORDNET_PARTS[sense.part] || sense.part)).slice(0, 4);
       add(shards, lemma.toLocaleLowerCase("en"), {
         h: lemma,
         d: definitions,
+        dp: kept.map(pair => pair[1]),
         p: partsOfSpeech,
         i: senses[0]?.id || "",
         v: "2025"
@@ -376,6 +396,40 @@ async function buildWiktionary(source) {
   return { shards, entries, version: new Date().toISOString().slice(0, 10) };
 }
 
+// English forms: what each inflected word is a form of, from the "form of"
+// senses (went → go, "simple past of go"). No meanings; the learner's own
+// dictionary explains the base. Spellings that are wrong, archaic or
+// dialectal are left out, so they never send a word somewhere unexpected.
+const SKIPPED_FORM_TAGS = new Set(["misspelling", "obsolete", "archaic", "nonstandard", "dialectal", "rare", "pronunciation-spelling", "eye-dialect", "colloquial", "slang"]);
+async function buildEnglishForms(source) {
+  const shards = [];
+  const seen = new Map();
+  let entries = 0;
+  for await (const entry of gzipJsonLines(source)) {
+    const word = String(entry.word || "").trim();
+    if (!word || /\s/.test(word)) continue;
+    const key = word.toLocaleLowerCase("en");
+    for (const sense of entry.senses || []) {
+      const base = String(sense.form_of?.[0]?.word || "").trim();
+      if (!base || base.toLocaleLowerCase("en") === key || /\s/.test(base)) continue;
+      if ((sense.tags || []).some(tag => SKIPPED_FORM_TAGS.has(tag))) continue;
+      // A capitalized entry is a name or an abbreviation (WAs, plural of WA),
+      // and shares its key with the word a learner clicks (was).
+      if (word !== key) continue;
+      // The form line only: "simple past of leave", without the sense the
+      // page quotes after it or a closing full stop.
+      const gloss = String((sense.glosses || []).at(-1) || "").replace(/\s*\(“[^”]*”\)/g, "").replace(/\.$/, "").trim();
+      const bases = seen.get(key) || new Set();
+      if (bases.has(base) || bases.size >= 2) continue;
+      if (!bases.size) entries += 1;
+      bases.add(base);
+      seen.set(key, bases);
+      add(shards, key, { b: base, g: gloss });
+    }
+  }
+  return { shards, entries, version: new Date().toISOString().slice(0, 10) };
+}
+
 // The same 64 shards as one file, which is what the extension downloads: one
 // request, one checksum. Keep this layout in step with the extension's
 // dictionary-pack.js:
@@ -465,6 +519,12 @@ if (wanted("wiktionary")) {
     const wiktionary = await buildWiktionary(source);
     await pack(`wiktionary-${code}`, "Wiktionary", code, ["en"], credit.wiktionary, wiktionary, wiktionary.shards);
   }
+}
+
+if (wanted("english-forms")) {
+  console.log("dictionary build: reading Wiktionary (English forms)…");
+  const forms = await buildEnglishForms(sources.wiktionaryEn);
+  await pack("english-forms", "English forms", "en", [], credit.wiktionary, forms, forms.shards);
 }
 
 await writeFile(join(outputRoot, "catalog.json"), JSON.stringify({
